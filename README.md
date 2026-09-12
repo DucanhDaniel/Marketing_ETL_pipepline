@@ -1,300 +1,295 @@
 # Marketing ETL Pipeline
 
-This repository contains the backend server for the Marketing ETL Pipeline project, providing a reporting API, dashboard for monitoring, and asynchronous job processing capabilities.
+This repository contains the backend server for the Marketing ETL Pipeline project, providing a high-performance reporting API, real-time dashboard monitoring, distributed Celery task processing, and an intelligent AIMD-controlled pipeline for Facebook Ads and TikTok GMV data ingestion into Google Sheets.
 
-## 🚀 Features
+---
 
-- **High Throughput & Scalability**: Proven in a production environment to process **400k+ records per day**.
-- **Dashboard**: A comprehensive dashboard to monitor tasks, logs, and system status (`/dashboard`).
-- **Async Job Processing**: Utilizes **Celery** and **Redis** for handling background tasks such as generating reports and data processing.
-- **Facebook Ads Integration**: Modules to process and fetch data from Facebook Ads (`services/facebook`).
-- **Google Sheets Integration**: Functionality to write formatted data directly to Google Sheets (`services/sheet_writer`).
-- **Currency Exchange**: Service for handling currency conversion (`services/currency`).
-- **GMV Tracking**:  Tracking and analysis of Gross Merchandise Value (`services/gmv`).
-- **API Documentation**: Auto-generated Swagger UI documentation available at `/docs`.
+## 🚀 Key Features
+
+- **AIMD Dynamic Concurrency Gate**: Controls simultaneous Facebook Graph API batch requests via Additive Increase / Multiplicative Decrease algorithm (Initial: 6, Min: 2, Max: 8), scaling up on success and halving on rate limits.
+- **Distributed Rate Limit Coordinator (Redis)**: Shares real-time rate limit usage (`app_usage_pct`, `account_usage_pct`) across worker threads and processes with 60s TTL. Granularly isolates throttled accounts from healthy accounts and performs preflight checks to self-delay before hitting Facebook.
+- **High Throughput Wave Execution**: `ThreadPoolExecutor` parallel wave batching replaces sequential loops, achieving **3x – 6x higher ingestion speed**.
+- **Worker Resilience & Auto-Healing**: Resilient MongoDB lazy connections and Celery healthcheck pings (`celery inspect ping`) with Docker Compose healthcheck dependencies, eliminating crash loops.
+- **Facebook Ads Integration**: Two-Phase Fetching Strategy (`services/facebook/daily_processor2.py`) fetching filtered insights first, then batching metadata join by ID.
+- **TikTok GMV Integration**: Detailed performance tracking for Product and Creative levels (`services/gmv`).
+- **Google Sheets Integration**: Formatted data writing, automatic schema matching, and append/overwrite modes (`services/sheet_writer` & `utils/utils.py`).
+- **Monitoring Dashboard**: Web interface to track jobs, inspect live worker execution logs, and visualize API usage metrics (`/dashboard`).
+- **Nginx Gatekeeper**: Reverse proxy protecting dashboard and API endpoints with HTTP Basic Auth.
+- **Interactive API Documentation**: Auto-generated Swagger UI available at `/docs`.
+
+---
 
 ## 🛠 Tech Stack
 
-- **Framework**: [FastAPI](https://fastapi.tiangolo.com/)
-- **Database**: [MongoDB](https://www.mongodb.com/)
-- **Message Broker**: [Redis](https://redis.io/)
-- **Task Queue**: [Celery](https://docs.celeryq.dev/)
+- **Framework**: [FastAPI](https://fastapi.tiangolo.com/) (ASGI) & [Uvicorn](https://www.uvicorn.org/) / [Gunicorn](https://gunicorn.org/)
+- **Package & Environment Manager**: [uv](https://github.com/astral-sh/uv) (Python 3.12 pinned)
+- **Database**: [MongoDB](https://www.mongodb.com/) (Job logs, task history, caching)
+- **Message Broker & Distributed Cache**: [Redis](https://redis.io/) (Celery broker, rate limit state, concurrency coordination)
+- **Task Queue**: [Celery](https://docs.celeryq.dev/) (Prefork workers with healthcheck probes)
+- **Reverse Proxy**: [Nginx](https://nginx.org/) (Port 8011 gatekeeper with Basic Auth)
 - **Containerization**: [Docker](https://www.docker.com/) & Docker Compose
+
+---
+
+## 🧠 Rate Limiting & Concurrency Architecture
+
+### 1. AIMD Concurrency Gate (`services/facebook/rate_limiter/concurrency_gate.py`)
+```text
+                  +-----------------------------------+
+                  |  Initial Concurrency: 6 (Min: 2, Max: 8)  |
+                  +-----------------------------------+
+                       |                           ^
+     >= 20s of success |                           | Halve concurrency
+     (Additive Increase|                           | + 60s cooldown
+            +1 slot)   v                           | (Multiplicative Decrease)
+                  +-----------------------------------+
+                  |  Hard Rate Limit Error Hit        |
+                  |  (Codes: 4, 17, 80000, 80004...)  |
+                  +-----------------------------------+
+                       |
+                       | Idle > 30 mins
+                       v
+                  +-----------------------------------+
+                  |   Reset to Initial Concurrency (6)|
+                  +-----------------------------------+
+```
+
+- **Thread-safe**: Implemented with `threading.RLock()` and `threading.Condition`.
+- **In-memory fallback**: If Redis is unreachable, seamlessly switches to local thread management without blocking or crashing tasks.
+
+### 2. Rate Limit Coordinator (`services/facebook/rate_limiter/rate_limit_coordinator.py`)
+- **Shared State**: Real-time tracking of usage percentages in Redis with 60s TTL (`fb:ratelimit:app:<id>:usage` and `fb:ratelimit:acc:<id>:usage`).
+- **Scope Separation**:
+  - **App-level lock** (Code 4 or App Usage $\ge 95\%$): Locks only the Facebook App for 300s (or 60s if $\ge 75\%$).
+  - **Account-level lock** (Code 17 $\rightarrow$ 300s; Code 80000/80004 $\rightarrow$ 600s; Other codes $\rightarrow$ 180s): Locks *only* the affected ad account. Other ad accounts under the same job continue processing.
+- **Preflight Throttle**: Checks locks prior to dispatching each wave batch. If throttled, sleeps proactively instead of getting penalized by Facebook.
+
+---
 
 ## 📦 Installation & Setup
 
 ### Prerequisites
+- Docker & Docker Compose
+- Python 3.12+ (managed via `uv` recommended)
 
-- Docker
-- Docker Compose
+### 1. Clone & Environment Configuration
+```bash
+git clone https://github.com/DucanhDaniel/Tiktok_OpenDB_server.git
+cd Tiktok_OpenDB_server
+```
 
-### Steps
+Create a `.env` file in the root directory:
+```env
+# Application & Broker
+REDIS_HOST=redis
+REDIS_PASSWORD=opendb_redis_123
 
-1.  **Clone the repository:**
-    ```bash
-    git clone <repository-url>
-    cd Marketing_ETL_Pipeline
-    ```
+# MongoDB
+MONGO_ROOT_USER=root
+MONGO_ROOT_PASSWORD=opendb_mongodb_123
+MONGO_DATABASE=opendb_database
+MONGO_URI="mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/"
+MONGO_LOCAL_URI="mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@localhost:27017/"
 
-2.  **Environment Configuration:**
-    Create a `.env` file in the root directory. You can copy the structure from a sample if available, or ensure the following variables are set:
-    *   `MONGO_ROOT_USER`
-    *   `MONGO_ROOT_PASSWORD`
-    *   `MONGO_URI="mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/"`
-    *   `MONGO_DATABASE`
-    *   `REDIS_PASSWORD`
-    *   `REDIS_HOST`
-    *   `GOOGLE_CREDENTIALS_PATH`
+# Google Sheets
+GOOGLE_CREDENTIALS_PATH=db-connector-v1-b12681524556.json
+GOOGLE_SPREADSHEET_ID=1tIKnATQ5886Kguu8AUbZ9XVU1Xww0wa4ido5ELbh0LQ
 
-3. **Running with Docker Compose**
+# Facebook API
+FACEBOOK_ACCESS_TOKEN=your_facebook_access_token_here
+FB_APP_ID=your_fb_app_id
+FB_APP_SECRET=your_fb_app_secret
 
-    ```bash
-    docker-compose up -d --build
-    ```
+# TikTok API (Optional)
+TIKTOK_ACCESS_TOKEN=your_tiktok_token
+```
 
-4.  **Access the Application:**
-    -   **API**: `http://localhost:8011`
-    -   **Dashboard**: `http://localhost:8011/dashboard`
-    -   **API Docs**: `http://localhost:8011/docs`
-### Google Sheets Integration Setup
+### 2. Start Services via Docker Compose
+```bash
+docker compose up -d --build
+```
 
-To enable the application to write reports to Google Sheets, follow these steps:
+Verify service health:
+```bash
+docker compose ps
+```
+All containers (`nginx_gatekeeper`, `tiktok_api_server`, `celery_worker`, `my-mongo-db`, `my-redis-server`) should be in `Up (healthy)` state.
 
-1.  **Create a Google Service Account:**
-    *   Go to the [Google Cloud Console](https://console.cloud.google.com/).
-    *   Create a new project or select an existing one.
-    *   Navigate to **APIs & Services** > **Credentials**.
-    *   Click **Create Credentials** > **Service Account**.
-    *   Follow the prompts to create the account.
-    *   Once created, go to the **Keys** tab of the service account and create a new key (JSON format).
-    *   Download the JSON file.
+### 3. Service Access Ports
+- **API & Dashboard Gateway**: `http://localhost:8011`
+- **Dashboard UI**: `http://localhost:8011/dashboard` (Default Auth: `admin` / `.htpasswd`)
+- **Swagger Docs**: `http://localhost:8011/docs`
+- **Exposed Host DBs** (for local scripts/debugging):
+  - Redis: `127.0.0.1:6379`
+  - MongoDB: `127.0.0.1:27017`
 
-2.  **Configure the Application:**
-    *   Rename the downloaded JSON file to `credentials.json` and place it in the root directory of the project.
-    *   **OR** set the `GOOGLE_CREDENTIALS_PATH` environment variable in your `.env` file to point to the absolute path of your JSON key file.
+---
 
-3.  **Share Access to Target Sheets:**
-    *   Open the JSON key file you downloaded and find the `client_email` field (e.g., `service-account-name@project-id.iam.gserviceaccount.com`).
-    *   Open the Google Sheet where you want reports to be written.
-    *   Click the **Share** button.
-    *   Paste the `client_email` address and give it **Editor** access.
-    *   **Note:** The application will fail to write data if the service account does not have edit access to the destination sheet.
+## 🧪 Running Unit Tests
 
+The test suite validates the Concurrency Gate, Rate Limit Coordinator, Concurrent Wave Execution, Error Handlers, and Worker Resilience:
 
+```bash
+uv run python -m unittest discover -s tests/unit
+```
 
-## 📖 API Documentation
+### Test Coverage Summary
+| Test Suite | Description |
+| :--- | :--- |
+| `test_concurrency_gate.py` | AIMD bounds, +1 growth every 20s, halving on error, cooldown, 30m idle reset, context manager, Redis sync |
+| `test_rate_limit_coordinator.py` | Usage TTL 60s, App vs. Account lock scopes, error backoffs (4, 17, 80000, 613), preflight throttling, in-memory fallback |
+| `test_concurrent_wave.py` | ThreadPoolExecutor wave execution, batch ordering preservation, preflight throttle self-delay |
+| `test_rate_limit.py` | EnhancedBackoffHandler response rate limits, summary limits, combined priority |
+| `test_worker_resilience.py` | Lazy MongoDB client, Celery ping resilience, Docker Compose healthcheck deps |
 
-The server exposes the following endpoints:
+---
+
+## 🏃 Running Real Reports
+
+A standalone CLI runner script is included to trigger and monitor production reports:
+
+```bash
+# Run with default active accounts
+python run_real_facebook_report.py
+
+# Customize date range
+python run_real_facebook_report.py --start 2026-08-01 --end 2026-09-10
+
+# Specify destination sheet & tab
+python run_real_facebook_report.py --sheet-id "1tIKnATQ5886Kguu8AUbZ9XVU1Xww0wa4ido5ELbh0LQ" --sheet-name "(FAD) Facebook Ads Data - Campaign Daily Report"
+
+# Append to sheet instead of overwrite
+python run_real_facebook_report.py --append
+```
+
+---
+
+## 📖 API Reference
 
 ### 1. Create Report Job
-*   **Endpoint**: `POST /reports/create-job`
-*   **Description**: Queues a background job to generate a report.
-*   **Body** (`application/json`):
-    ```json
-    {
-      "task_type": "string (e.g., 'facebook_daily', 'tiktok_product')",
-      "job_id": "string (unique identifier)",
-      "task_id": "string",
-      "access_token": "string (platform access token)",
-      "start_date": "YYYY-MM-DD",
-      "end_date": "YYYY-MM-DD",
-      "user_email": "string",
-      "spreadsheet_id": "string (Google Sheet ID)",
-      "sheet_name": "string",
-      "is_overwrite": false,
-      "accounts": ["string (optional)"],
-      "advertiser_id": "string (optional)",
-      "store_id": "string (optional)"
-    }
-    ```
+* **Endpoint**: `POST /reports/create-job`
+* **Content-Type**: `application/json`
 
-### 2. Dashboard Data
-*   **Endpoint**: `GET /api/dashboard`
-*   **Description**: Retrieves aggregated stats and a list of recent jobs for the dashboard.
-
-### 3. Job Logs
-*   **Endpoint**: `GET /api/dashboard/logs/{job_id}`
-*   **Description**: Fetches the full execution logs for a specific job ID.
-
-### 4. Cancel Job
-*   **Endpoint**: `POST /reports/{job_id}/cancel`
-*   **Description**: Requests cancellation of a running job.
-
-For interactive documentation, visit `/docs` when the server is running.
-
-## 📋 Supported Task Types & Templates
-
-The system supports two main platforms: **Facebook Ads** and **TikTok GMV**.
-
-### 1. Facebook Ads
-*   **Required Params**: `access_token`, `accounts` (list of `{id, name}`), `start_date`, `end_date`, `template_name`, `spreadsheet_id`, `sheet_name`, `selected_fields`.
-
-> [!NOTE]
-> To find the full list of available `selected_fields` (or `selectable_fields` config) for each template, please refer to the constant files in the source code:
-> *   **Facebook Ads**: Check `services/facebook/constant.py`.
-> *   **TikTok GMV**: Check the reporter files in `services/gmv/`.
-
-#### Task Type: `facebook_daily`
-For reports with daily breakdown.
-
-| Template Name | Description | Level |
-| :--- | :--- | :--- |
-| `Account Daily Report` | Daily breakdown at Account level | Account |
-| `Campaign Daily Report` | Daily breakdown at Campaign level | Campaign |
-| `Ad Set Daily Report` | Daily breakdown at Ad Set level | AdSet |
-| `Ad Daily Report` | Daily breakdown at Ad level | Ad |
-| `Ad Creative Daily Report` | Daily breakdown with Creative details | Ad |
-
-#### Task Type: `facebook_performance`
-For reports aggregated over the entire period.
-
-| Template Name | Description | Level |
-| :--- | :--- | :--- |
-| `Campaign Overview Report` | General campaign performance | Campaign |
-| `Ad Set Performance Report` | Ad Set level performance | AdSet |
-| `Ad Performance Report` | Ad level performance | Ad |
-| `Ad Creative Report` | Creative details and performance | Ad |
-
-#### Task Type: `facebook_breakdown`
-For reports broken down by dimensions like Age, Gender, Region, etc.
-
-| Template Name | Description | Level |
-| :--- | :--- | :--- |
-| `Campaign Performance by AGE & GENDER` | Breakdown by Age and Gender | Campaign |
-| `Campaign Performance by Age` | Breakdown by Age only | Campaign |
-| `Campaign Performance by Gender` | Breakdown by Gender only | Campaign |
-| `Campaign Performance by Platform` | Breakdown by Publisher Platform & Position | Campaign |
-| `Campaign Performance by Region` | Breakdown by Region | Campaign |
-| `Campaign Performance by Hour (Audience Time)` | Hourly breakdown | Campaign |
-| `AGE & GENDER_DETAILED_REPORT` | Detailed Daily Ad level by Age & Gender | Ad |
-| `LOCATION_DETAILED_REPORT` | Detailed Daily Ad level by Country & Region | Ad |
-
-### 2. TikTok GMV
-*   **Task Types**:
-    *   `product`: Product performance detail.
-    *   `creative`: Creative performance detail.
-*   **Required Params**: `access_token`, `advertiser_id`, `store_id`, `start_date`, `end_date`, `spreadsheet_id`, `sheet_name`.
-
-## 🔄 Usage Workflow
-
-1.  **Prepare your Google Sheet**: Share edit access to the service account email.
-2.  **Call API**: Send a `POST` request to `/reports/create-job`.
-
-**Example Request (Facebook):**
+#### Example Request:
 ```json
 {
   "task_type": "facebook_daily",
   "job_id": "job_fb_001",
   "task_id": "task_fb_001",
   "access_token": "YOUR_FB_ACCESS_TOKEN",
-  "start_date": "2023-10-01",
-  "end_date": "2023-10-07",
+  "start_date": "2026-08-20",
+  "end_date": "2026-09-10",
   "user_email": "user@example.com",
-  "spreadsheet_id": "1A2B3C...",
-  "sheet_name": "FB_Report",
-  "template_name": "Campaign Overview Report",
+  "spreadsheet_id": "1tIKnATQ5886Kguu8AUbZ9XVU1Xww0wa4ido5ELbh0LQ",
+  "sheet_name": "(FAD) Facebook Ads Data - Campaign Daily Report",
+  "template_name": "Campaign Daily Report",
   "accounts": [
-    {"id": "act_123456789", "name": "My Ad Account"}
+    {"id": "act_336711191536685", "name": "18/9_VND_1"},
+    {"id": "act_948290596967304", "name": "BM MẠNH SÁO 2"}
   ],
+  "is_overwrite": true,
   "selected_fields": [
     "campaign_name",
     "spend",
     "impressions",
     "clicks",
-    "ctr",
     "cpc",
-    "Purchases",
-    "Cost Purchases",
-    "Purchase ROAS"
+    "ctr"
   ]
 }
 ```
 
-**Example Request (TikTok GMV):**
-```json
-{
-  "task_type": "product",
-  "job_id": "job_tt_001",
-  "task_id": "task_tt_001",
-  "access_token": "YOUR_TIKTOK_ACCESS_TOKEN",
-  "start_date": "2023-10-01",
-  "end_date": "2023-10-07",
-  "user_email": "user@example.com",
-  "spreadsheet_id": "1A2B3C...",
-  "sheet_name": "TikTok_Product_Report",
-  "advertiser_id": "123456789",
-  "store_id": "987654321"
-}
-```
+### 2. Cancel Job
+* **Endpoint**: `POST /reports/{job_id}/cancel`
+* Sets cancellation flag in Redis (`job:{job_id}:cancel_requested`). The worker checks this flag between waves and gracefully aborts.
 
-## 🔒 Security & Nginx
+### 3. Dashboard API
+* **Endpoint**: `GET /api/dashboard?time_range=7d`
+* **Auth**: HTTP Basic Auth
+* Returns aggregated job statistics, success/failure counts, and time series.
 
-The application uses **Nginx** as a reverse proxy and for basic authentication to protect sensitive endpoints.
+### 4. Job Logs
+* **Endpoint**: `GET /api/dashboard/logs/{job_id}`
+* **Auth**: HTTP Basic Auth
+* Returns complete worker stdout and execution logs stored in MongoDB `task_logs`.
 
-### Protected Endpoints
-The following endpoints are protected by HTTP Basic Auth:
-*   `/dashboard`: The main dashboard UI.
-*   `/api/dashboard`: API endpoints used by the dashboard.
+---
 
-### Resetting Dashboard Password
-The credentials are stored in the `.htpasswd` file. To reset or change the password:
+## 📋 Supported Templates
 
-1.  **Install `htpasswd` utility** (if not available):
-    *   **Ubuntu/Debian**: `sudo apt install apache2-utils`
-    *   **Windows**: Use an online generator or Python script.
+### 1. Facebook Ads (`task_type`: `facebook_daily`, `facebook_performance`, `facebook_breakdown`)
+Configuration and field definitions are maintained in `services/facebook/constant.py`.
 
-2.  **Generate new `.htpasswd` file**:
-    ```bash
-    # Usage: htpasswd -c .htpasswd <username>
-    htpasswd -c .htpasswd admin
-    # You will be prompted to enter the new password.
-    ```
+| Template Name | Task Type | Level | Strategy |
+| :--- | :--- | :--- | :--- |
+| `Campaign Daily Report` | `facebook_daily` | Campaign | Direct insights pagination with spend > 0 filtering |
+| `Ad Daily Report` | `facebook_daily` | Ad | Two-Phase: /insights $\rightarrow$ metadata fetch for active IDs |
+| `Campaign Overview Report` | `facebook_performance` | Campaign | Aggregated metrics over period |
+| `Campaign Performance by AGE & GENDER` | `facebook_breakdown` | Campaign | Flattened breakdown slices |
+| `Campaign Performance by Platform` | `facebook_breakdown` | Campaign | Publisher platform & placement |
 
-3.  **Restart Nginx container**:
-    ```bash
-    docker-compose restart nginx
-    ```
+### 2. TikTok GMV (`task_type`: `product`, `creative`)
+| Template Name | Description |
+| :--- | :--- |
+| `product` | Product performance details and GMV |
+| `creative` | Video creative performance details and GMV |
 
-## 📊 Dashboard Guide
-
-The dashboard provides a centralized view of all reporting jobs.
-
-### 1. Job List
-The main view provides a summary of all active and completed jobs. You can monitor the status, start time, and progress of each report generation task.
-
-![Job List Overview](docs/images/Screenshot%202026-02-15%20160725.png)
-*Figure 1: Dashboard Overview*
-
-![Job List Details](docs/images/Screenshot%202026-02-15%20160740.png)
-*Figure 2: Viewing Top user status*
-
-![Job List Pagination](docs/images/Screenshot%202026-02-15%20160755.png)
-*Figure 3: Job List*
-
-### 2. Task Details
-Clicking on a specific **Job ID** opens the detailed view. Here you can see:
-*   **API Usage Charts**: Visualize the number of API calls and potential rate limits.
-*   **Execution Logs**: Real-time logs from the worker process.
-
-**API Usage Tracking:**
-![API Usage Charts](docs/images/Screenshot%202026-02-15%20161017.png)
-
-**Worker Execution Logs:**
-![Worker Logs](docs/images/Screenshot%202026-02-15%20161038.png)
+---
 
 ## 🗂 Project Structure
 
-- `main.py`: Entry point for the FastAPI application.
-- `workers/`: Contains Celery task definitions and workers.
-- `services/`: Business logic and service modules (Facebook, Dashboard, GMO, etc.).
-- `models/`: Pydantic models and database schemas.
-- `static/`: Static files for the dashboard (HTML, JS, CSS).
-- `docker-compose.yml`: Docker services configuration.
+```text
+Tiktok_OpenDB_server/
+├── docker-compose.yml              # Services definition (api, worker, redis, mongo, nginx, autoheal)
+├── Dockerfile                      # Python container build configuration
+├── main.py                         # FastAPI entrypoint, routing, CORS, and middleware
+├── pyproject.toml                  # Project metadata and dependencies (pinned Python 3.12)
+├── run_real_facebook_report.py     # Standalone CLI runner for real data execution
+│
+├── models/
+│   └── schemas.py                  # Pydantic schemas (CreateJobRequest, etc.)
+│
+├── services/
+│   ├── database/                   # MongoDB client with retry and lazy init
+│   ├── facebook/                   # Facebook Graph API reporting engine
+│   │   ├── base_processor.py       # FacebookAdsBaseReporter with concurrent wave execution
+│   │   ├── daily_processor2.py     # Two-phase daily reporter
+│   │   ├── generic_processor.py    # Overview performance reporter
+│   │   ├── breakdown_processor.py  # Demographic/placement breakdown reporter
+│   │   ├── constant.py             # Template schemas, conversion mappings, action maps
+│   │   ├── err_handler/            # Rate limit backoff & error classification
+│   │   └── rate_limiter/           # [NEW] AIMD Concurrency Gate & Rate Limit Coordinator
+│   │       ├── concurrency_gate.py       # Dynamic AIMD gate (2-8 slots, 20s growth, 60s cooldown)
+│   │       └── rate_limit_coordinator.py # Distributed Redis rate limit coordinator & preflight
+│   ├── gmv/                        # TikTok GMV tracking services
+│   ├── sheet_writer/               # Google Sheets writer service
+│   └── currency/                   # Currency exchange service
+│
+├── workers/
+│   ├── tasks_modular.py            # Celery app, Celery beat, run_report_job task
+│   ├── facebook_ads_worker.py      # Facebook report worker implementations
+│   └── base_report_worker.py       # Base worker lifecycle and progress reporter
+│
+└── tests/
+    └── unit/
+        ├── test_concurrency_gate.py       # Tests for AIMD dynamic gate logic
+        ├── test_rate_limit_coordinator.py # Tests for Redis state & lock scopes
+        ├── test_concurrent_wave.py        # Tests for ThreadPool wave execution
+        ├── test_rate_limit.py             # Tests for EnhancedBackoffHandler
+        └── test_worker_resilience.py      # Tests for lazy DB client & Celery pings
+```
 
-## 🤝 Contributing
+---
 
-1.  Fork the repository.
-2.  Create a new branch (`git checkout -b feature/your-feature`).
-3.  Commit your changes (`git commit -am 'Add new feature'`).
-4.  Push to the branch (`git push origin feature/your-feature`).
-5.  Create a new Pull Request.
+## 🤝 Contributing & Maintenance
+
+1. Ensure all unit tests pass before committing:
+   ```bash
+   uv run python -m unittest discover -s tests/unit
+   ```
+2. When introducing new environment dependencies, update `pyproject.toml` using `uv add <package>` to maintain lockfile integrity.
+3. Test container health after Docker Compose edits:
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
