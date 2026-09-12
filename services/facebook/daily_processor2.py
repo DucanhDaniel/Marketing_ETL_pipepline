@@ -25,10 +25,9 @@ class FacebookDailyReporterV2(FacebookAdsBaseReporter):
     """
     
     def __init__(self, *args, redis_client=None, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, redis_client=redis_client, **kwargs)
         self.page_map = {}
-        self.redis_client = redis_client
-        if self.redis_client is None:
+        if not self.redis_client:
             try:
                 import redis
                 import os

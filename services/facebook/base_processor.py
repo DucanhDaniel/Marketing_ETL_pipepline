@@ -6,6 +6,9 @@ Xử lý batch requests đến Facebook Graph API với rate limit backoff thôn
 import requests
 import json
 import time
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional, Callable
 from .constant import FACEBOOK_REPORT_TEMPLATES_STRUCTURE, CONVERSION_METRICS_MAP
 from datetime import datetime, timedelta
@@ -13,6 +16,7 @@ from collections import defaultdict
 import logging
 from services.facebook.err_handler.rate_limit import EnhancedBackoffHandler
 from services.facebook.utils.batch_sender import send_batch_request
+from services.facebook.rate_limiter import FacebookConcurrencyGate, FacebookRateLimitCoordinator
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -40,7 +44,8 @@ class FacebookAdsBaseReporter:
         api_version: str = API_VERSION,
         email: Optional[str] = None,
         progress_callback: Optional[Callable] = None,
-        job_id: Optional[str] = None
+        job_id: Optional[str] = None,
+        redis_client = None
     ):
         """
         Khởi tạo Facebook Batch Reporter.
@@ -51,6 +56,7 @@ class FacebookAdsBaseReporter:
             email: Email để tracking (optional)
             progress_callback: Callback function để report progress (optional)
             job_id: Job ID để tracking log (optional)
+            redis_client: Redis client instance (optional)
         """
         self.access_token = access_token
         self.api_version = api_version
@@ -62,6 +68,30 @@ class FacebookAdsBaseReporter:
         self.progress_callback = progress_callback
         self.job_id = job_id
         
+        self.redis_client = redis_client
+        if self.redis_client is None:
+            try:
+                import redis
+                client = redis.Redis(
+                    host=os.getenv('REDIS_HOST', 'localhost'),
+                    port=6379,
+                    db=0,
+                    password=os.getenv('REDIS_PASSWORD'),
+                    decode_responses=True,
+                    socket_connect_timeout=0.5,
+                    socket_timeout=0.5
+                )
+                client.ping()
+                self.redis_client = client
+            except Exception as e:
+                logger.warning(f"Could not initialize Redis client in base reporter: {e}")
+                self.redis_client = None
+
+        self.concurrency_gate = FacebookConcurrencyGate(redis_client=self.redis_client)
+        self.rate_limit_coordinator = FacebookRateLimitCoordinator(redis_client=self.redis_client)
+        self.app_id = os.getenv("FB_APP_ID")
+        self._timestamps_lock = threading.Lock()
+
         self.summaries = []
         self.batch_count = 0
         self.total_backoff_sec = 0        
@@ -203,29 +233,29 @@ class FacebookAdsBaseReporter:
         Returns:
             List of responses với metadata attached
         """
-        # --- Rate limit logic: 100 calls / 20s ---
+        # --- Rate limit logic: 100 calls / 20s (Thread-safe) ---
         num_requests = len(urls_for_batch)
         now = time.time()
         
-        if not hasattr(self, 'request_timestamps'):
-            self.request_timestamps = []
-            
-        # Xóa các timestamps cũ hơn 20s
-        self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 20]
-        
-        # Kiểm tra xem nếu thêm num_requests có vượt quá 100 không
-        if len(self.request_timestamps) + num_requests > 100:
-            excess = len(self.request_timestamps) + num_requests - 100
-            # Cần chờ cho đến khi excess requests trôi qua mốc 20s
-            wait_time = 20 - (now - self.request_timestamps[excess - 1])
-            if wait_time > 0:
-                logger.info(f"Rate limiting: Chờ {wait_time:.2f}s để đảm bảo giới hạn 100 calls/20s")
-                time.sleep(wait_time)
-                now = time.time()
-                self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 20]
+        with self._timestamps_lock:
+            if not hasattr(self, 'request_timestamps'):
+                self.request_timestamps = []
                 
-        # Cập nhật timestamps cho các requests chuẩn bị gửi
-        self.request_timestamps.extend([now] * num_requests)
+            # Xóa các timestamps cũ hơn 20s
+            self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 20]
+            
+            # Kiểm tra xem nếu thêm num_requests có vượt quá 100 không
+            if len(self.request_timestamps) + num_requests > 100:
+                excess = len(self.request_timestamps) + num_requests - 100
+                wait_time = 20 - (now - self.request_timestamps[excess - 1])
+                if wait_time > 0:
+                    logger.info(f"Rate limiting: Chờ {wait_time:.2f}s để đảm bảo giới hạn 100 calls/20s")
+                    time.sleep(wait_time)
+                    now = time.time()
+                    self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 20]
+                    
+            # Cập nhật timestamps cho các requests chuẩn bị gửi
+            self.request_timestamps.extend([now] * num_requests)
         # -----------------------------------------
 
         for attempt in range(1, self.MAX_RETRIES + 1):
@@ -291,34 +321,77 @@ class FacebookAdsBaseReporter:
         wave_number: int
     ) -> List[Dict[str, Any]]:
         """
-        Xử lý một wave (nhiều batches).
+        Xử lý một wave (nhiều batches) đồng thời sử dụng ConcurrencyGate và RateLimitCoordinator.
         
         Returns:
-            List of all responses from wave
+            List of all responses from wave (bảo toàn đúng thứ tự ban đầu)
         """
-        all_responses = []
-        batch_count = (len(requests_for_wave) + batch_size - 1) // batch_size
-        
-        logger.info(f"\n===== SÓNG {wave_number}: {len(requests_for_wave)} requests, {batch_count} batches =====")
-        
+        if not requests_for_wave:
+            return []
+
+        batches = []
         for i in range(0, len(requests_for_wave), batch_size):
             batch_slice = requests_for_wave[i:i + batch_size]
             urls_for_batch = [req["url"] for req in batch_slice]
             batch_number = (i // batch_size) + 1
+            batches.append((batch_number, urls_for_batch, batch_slice))
+
+        batch_count = len(batches)
+        current_gate_limit = self.concurrency_gate.current_limit
+        logger.info(f"\n===== SÓNG {wave_number}: {len(requests_for_wave)} requests, {batch_count} batches (AIMD Concurrency Limit: {current_gate_limit}) =====")
+
+        def _process_single_batch_task(batch_info):
+            b_num, urls, b_slice = batch_info
             
-            batch_responses = self._execute_single_batch(
-                urls_for_batch,
-                batch_slice,
-                batch_number,
-                wave_number
+            # Extract account_id from urls for preflight check
+            acc_id = None
+            for u in urls:
+                if "act_" in u:
+                    parts = u.split("/")
+                    for p in parts:
+                        if p.startswith("act_"):
+                            acc_id = p.split("?")[0]
+                            break
+                if acc_id:
+                    break
+
+            # Preflight check with Rate Limit Coordinator
+            is_throttled, wait_sec, reason = self.rate_limit_coordinator.preflight_check(
+                account_id=acc_id,
+                app_id=self.app_id
             )
-            
-            all_responses.extend(batch_responses)
-            
-            # Sleep giữa các batches (trừ batch cuối)
-            if i + batch_size < len(requests_for_wave):
-                time.sleep(sleep_time)
-        
+            if is_throttled and wait_sec > 0:
+                logger.warning(f"  ⏳ Preflight throttle for batch {b_num}: {reason}. Chờ {wait_sec:.1f}s...")
+                self._report_progress(f"  ⏳ Tự hoãn {wait_sec:.0f}s do {reason}...")
+                time.sleep(wait_sec)
+
+            # Acquire dynamic concurrency slot
+            self.concurrency_gate.acquire()
+            try:
+                responses = self._execute_single_batch(
+                    urls_for_batch=urls,
+                    batch_metadata=b_slice,
+                    batch_number=b_num,
+                    wave_number=wave_number
+                )
+                return b_num, responses
+            finally:
+                self.concurrency_gate.release()
+
+        indexed_results = {}
+        max_workers = min(batch_count, self.concurrency_gate.MAX_CONCURRENCY)
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_batch = {executor.submit(_process_single_batch_task, b): b[0] for b in batches}
+            for future in as_completed(future_to_batch):
+                b_num, responses = future.result()
+                indexed_results[b_num] = responses
+
+        # Recombine in exact original batch order
+        all_responses = []
+        for b_num in sorted(indexed_results.keys()):
+            all_responses.extend(indexed_results[b_num])
+
         return all_responses
     
     # ==================== HELPER FUNCTIONS ====================

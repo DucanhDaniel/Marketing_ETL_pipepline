@@ -162,7 +162,8 @@ class FacebookDailyWorker(FacebookAdsWorker):
             access_token=self.context["access_token"],
             email=self.context.get("user_email", "unknown@example.com"),
             progress_callback=self._send_progress,
-            job_id=self.job_id
+            job_id=self.job_id,
+            redis_client=getattr(self, "redis_client", None)
         )
 
 class FacebookPerformanceWorker(FacebookAdsWorker):
@@ -174,7 +175,8 @@ class FacebookPerformanceWorker(FacebookAdsWorker):
             access_token=self.context["access_token"],
             email=self.context.get("user_email", "unknown@example.com"),
             progress_callback=self._send_progress,
-            job_id=self.job_id
+            job_id=self.job_id,
+            redis_client=getattr(self, "redis_client", None)
         )
         
 class FacebookBreakdownWorker(FacebookAdsWorker):
@@ -186,7 +188,8 @@ class FacebookBreakdownWorker(FacebookAdsWorker):
             access_token=self.context["access_token"],
             email=self.context.get("user_email", "unknown@example.com"),
             progress_callback=self._send_progress,
-            job_id=self.job_id
+            job_id=self.job_id,
+            redis_client=getattr(self, "redis_client", None)
         )
         
     

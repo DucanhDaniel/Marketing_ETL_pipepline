@@ -15,3 +15,6 @@ wheels/
 
 data/
 gunicorn.ctl
+
+# Manual test & runner scripts
+run_real_facebook_report.py

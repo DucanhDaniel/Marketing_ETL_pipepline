@@ -17,7 +17,7 @@ class EnhancedBackoffHandler:
     Combines summary-based backoff (from batch API) với per-response error analysis.
     """
     
-    MAX_BACKOFF_SECONDS = 360  # 6 minutes
+    MAX_BACKOFF_SECONDS = 900  # 15 minutes (allows 600s for code 80000)
     PLUS_BACKOFF_SEC = 5  # Extra buffer time
     
     def __init__(self, reporter):
@@ -33,29 +33,63 @@ class EnhancedBackoffHandler:
         summary: Dict[str, Any] = None
     ):
         """
-        Analyze tất cả responses và summary để quyết định backoff.
-        
-        Args:
-            responses: List of response objects từ batch API
-            summary: Summary dict từ batch API (optional)
-            
-        Raises:
-            Exception: Nếu backoff time quá MAX_BACKOFF_SECONDS
+        Analyze tất cả responses và summary để quyết định backoff,
+        đồng thời đồng bộ trạng thái qua Coordinator và ConcurrencyGate.
         """
+        coordinator = getattr(self.reporter, 'rate_limit_coordinator', None)
+        concurrency_gate = getattr(self.reporter, 'concurrency_gate', None)
+
         # 1. Analyze individual responses for rate limit errors
         response_backoff = self._analyze_response_errors(responses)
         
+        # Notify coordinator & concurrency gate on hard errors
+        if response_backoff.get("rate_limit_errors"):
+            for err in response_backoff["rate_limit_errors"]:
+                acc_id = None
+                url = err.get("url", "")
+                if "act_" in url:
+                    parts = url.split("/")
+                    for p in parts:
+                        if p.startswith("act_"):
+                            acc_id = p.split("?")[0]
+                            break
+                if coordinator:
+                    coordinator.handle_error(
+                        error_code=err["error_code"],
+                        error_subcode=err.get("error_subcode"),
+                        account_id=acc_id
+                    )
+                if concurrency_gate:
+                    concurrency_gate.report_hard_error(
+                        error_code=err["error_code"],
+                        account_id=acc_id
+                    )
+
         # 2. Analyze summary from batch API (if available)
         summary_backoff = self._calculate_backoff_from_summary(summary) if summary else {
             "should_backoff": False,
             "backoff_seconds": 0,
             "reason": None
         }
+
+        # Sync summary metrics to coordinator
+        if summary and coordinator:
+            rate_limits = summary.get("rate_limits", {})
+            app_usage = rate_limits.get("app_usage_pct", 0)
+            if app_usage > 0:
+                coordinator.record_app_usage(getattr(self.reporter, 'app_id', None), app_usage)
+            for acc in rate_limits.get("account_details", []):
+                acc_id = acc.get("account_id")
+                insights_usage = acc.get("insights_usage_pct", 0)
+                eta = acc.get("eta_seconds", 0)
+                coordinator.record_account_usage(acc_id, insights_usage, eta)
         
         # 3. Combine: Take the MAXIMUM backoff needed
         should_backoff = response_backoff["should_backoff"] or summary_backoff["should_backoff"]
         
         if not should_backoff:
+            if concurrency_gate:
+                concurrency_gate.report_success()
             return 0
         
         backoff_seconds = max(
