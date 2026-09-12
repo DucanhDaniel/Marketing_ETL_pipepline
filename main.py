@@ -21,7 +21,11 @@ REDIS_HOST = os.getenv('REDIS_HOST')
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 app = FastAPI(title="TikTok Reporting API", version="2.0.0")
-db_client = MongoDbClient()
+try:
+    db_client = MongoDbClient()
+except Exception as e:
+    logger.error(f"Failed to initialize MongoDbClient at startup: {e}")
+    db_client = None
 redis_client = redis.Redis(host=REDIS_HOST, port=6379, db=0, password=REDIS_PASSWORD, decode_responses=True)
 
 app.add_middleware(

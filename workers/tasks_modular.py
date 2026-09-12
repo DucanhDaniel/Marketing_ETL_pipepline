@@ -52,7 +52,33 @@ redis_client = redis.Redis(
     decode_responses=True
 )
 
-db_client = MongoDbClient()
+_db_client = None
+
+def get_db_client() -> MongoDbClient | None:
+    """
+    Lazy initializer for MongoDB client.
+    Prevents crashing during module import or Celery inspect ping when MongoDB is temporarily unreachable.
+    """
+    global _db_client
+    if _db_client is not None:
+        try:
+            _db_client.client.admin.command('ping')
+            return _db_client
+        except Exception as e:
+            logger.warning(f"MongoDB connection check failed: {e}. Reconnecting...")
+            _db_client = None
+
+    try:
+        _db_client = MongoDbClient()
+        return _db_client
+    except Exception as e:
+        logger.error(f"Failed to connect to MongoDB: {e}")
+        return None
+
+def __getattr__(name: str):
+    if name == "db_client":
+        return get_db_client()
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 
 # ==================== CELERY SIGNALS ====================
@@ -60,7 +86,8 @@ db_client = MongoDbClient()
 @task_prerun.connect
 def on_task_prerun(sender=None, task_id=None, args=None, **kwargs):
     """Log task start to database"""
-    if sender and 'run_report_job' in sender.name and db_client: 
+    db = get_db_client()
+    if sender and 'run_report_job' in sender.name and db: 
         context = args[0]
         job_id = context.get("job_id")
         
@@ -90,7 +117,7 @@ def on_task_prerun(sender=None, task_id=None, args=None, **kwargs):
                 log_doc["accounts"] = context.get("accounts")
                 log_doc["template_name"] = context.get("template_name")
             
-            db_client.db.task_logs.insert_one(log_doc)
+            db.db.task_logs.insert_one(log_doc)
             
         except Exception as e:
             logger.error(f"Error logging task start for job {job_id}: {e}")
@@ -129,16 +156,17 @@ def on_task_postrun(sender=None, task_id=None, state=None, retval=None, args=Non
         
         # Update database
         try:
-            if db_client:
+            db = get_db_client()
+            if db:
                 end_time = datetime.now(timezone.utc)
-                start_log = db_client.db.task_logs.find_one({"celery_task_id": task_id})
+                start_log = db.db.task_logs.find_one({"celery_task_id": task_id})
                 
                 duration = -1
                 if start_log:
                     start_time = start_log['start_time'].replace(tzinfo=timezone.utc)
                     duration = (end_time - start_time).total_seconds()
                 
-                db_client.db.task_logs.update_one(
+                db.db.task_logs.update_one(
                     {"celery_task_id": task_id},
                     {"$set": {
                         "status": final_status,
@@ -198,11 +226,12 @@ def run_report_job(context: Dict[str, Any]):
     def save_logs_to_db():
         try:
             log_contents = log_capture_string.getvalue()
-            if db_client:
+            db = get_db_client()
+            if db:
 
                 print("Saving logs to DB...JobId: ", job_id)
 
-                db_client.db.task_logs.update_one(
+                db.db.task_logs.update_one(
                     {"job_id": job_id},
                     {"$set": {"full_logs": log_contents}}
                 )
@@ -218,9 +247,10 @@ def run_report_job(context: Dict[str, Any]):
             save_logs_to_db()
             
             # Save API usage to DB if available
-            if api_usage and db_client:
+            db = get_db_client()
+            if api_usage and db:
                 try:
-                    db_client.db.task_logs.update_one(
+                    db.db.task_logs.update_one(
                         {"job_id": job_id},
                         {"$set": {"api_total_counts": api_usage}}
                     )
@@ -238,7 +268,7 @@ def run_report_job(context: Dict[str, Any]):
         worker = WorkerFactory.create_worker(
             task_type=task_type,
             context=context,
-            db_client=db_client,
+            db_client=get_db_client(),
             redis_client=redis_client,
             progress_callback=send_progress_update
         )

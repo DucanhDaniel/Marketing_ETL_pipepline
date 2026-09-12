@@ -5,8 +5,8 @@ services:
     image: mongo:latest
     container_name: my-mongo-db
     restart: always
-    # ports:
-    #   - "127.0.0.1:27018:27017"
+    ports:
+      - "127.0.0.1:27017:27017"
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
@@ -16,10 +16,10 @@ services:
     healthcheck:
       test: |
         mongosh --host localhost --port 27017 -u ${MONGO_ROOT_USER} -p ${MONGO_ROOT_PASSWORD} --authenticationDatabase admin --eval "quit(db.runCommand({ ping: 1 }).ok ? 0 : 1)"
-      interval: 100s
+      interval: 20s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 15s
     command: mongod --quiet
     labels:
       - "autoheal=true"
@@ -29,8 +29,8 @@ services:
     image: redis:latest
     container_name: my-redis-server
     restart: always
-    # ports:
-    #   - "6379:6379"
+    ports:
+      - "127.0.0.1:6379:6379"
     command: redis-server --requirepass ${REDIS_PASSWORD}
     volumes:
       - redis-data:/data
@@ -74,7 +74,10 @@ services:
     env_file:
       - .env
     depends_on:
-      - redis # Đảm bảo Redis khởi động trước API
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
     labels:
       - "autoheal=true"
     healthcheck:
@@ -95,7 +98,10 @@ services:
     env_file:
       - .env
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
     labels:
       - "autoheal=true"
     healthcheck:
