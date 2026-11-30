@@ -6,12 +6,15 @@ This repository contains the backend server for the Marketing ETL Pipeline proje
 
 ## 🚀 Key Features
 
+- **High Throughput & Scalability**: Proven in a production environment to process **400k+ records per day**.
+- **Async Job Processing**: Utilizes **Celery** and **Redis** for handling background tasks such as generating reports and data processing.
 - **AIMD Dynamic Concurrency Gate**: Controls simultaneous Facebook Graph API batch requests via Additive Increase / Multiplicative Decrease algorithm (Initial: 6, Min: 2, Max: 8), scaling up on success and halving on rate limits.
 - **Distributed Rate Limit Coordinator (Redis)**: Shares real-time rate limit usage (`app_usage_pct`, `account_usage_pct`) across worker threads and processes with 60s TTL. Granularly isolates throttled accounts from healthy accounts and performs preflight checks to self-delay before hitting Facebook.
 - **High Throughput Wave Execution**: `ThreadPoolExecutor` parallel wave batching replaces sequential loops, achieving **3x – 6x higher ingestion speed**.
 - **Worker Resilience & Auto-Healing**: Resilient MongoDB lazy connections and Celery healthcheck pings (`celery inspect ping`) with Docker Compose healthcheck dependencies, eliminating crash loops.
 - **Facebook Ads Integration**: Two-Phase Fetching Strategy (`services/facebook/daily_processor2.py`) fetching filtered insights first, then batching metadata join by ID.
-- **TikTok GMV Integration**: Detailed performance tracking for Product and Creative levels (`services/gmv`).
+- **TikTok GMV Integration**: Tracking and analysis of Gross Merchandise Value, with detailed performance tracking for Product and Creative levels (`services/gmv`).
+- **Currency Exchange**: Service for handling currency conversion (`services/currency`).
 - **Google Sheets Integration**: Formatted data writing, automatic schema matching, and append/overwrite modes (`services/sheet_writer` & `utils/utils.py`).
 - **Monitoring Dashboard**: Web interface to track jobs, inspect live worker execution logs, and visualize API usage metrics (`/dashboard`).
 - **Nginx Gatekeeper**: Reverse proxy protecting dashboard and API endpoints with HTTP Basic Auth.
@@ -233,6 +236,35 @@ Configuration and field definitions are maintained in `services/facebook/constan
 | :--- | :--- |
 | `product` | Product performance details and GMV |
 | `creative` | Video creative performance details and GMV |
+
+---
+
+## 📊 Dashboard Guide
+
+The dashboard provides a centralized view of all reporting jobs.
+
+### 1. Job List
+The main view provides a summary of all active and completed jobs. You can monitor the status, start time, and progress of each report generation task.
+
+![Job List Overview](docs/images/Screenshot%202026-02-15%20160725.png)
+*Figure 1: Dashboard Overview*
+
+![Job List Details](docs/images/Screenshot%202026-02-15%20160740.png)
+*Figure 2: Viewing Top user status*
+
+![Job List Pagination](docs/images/Screenshot%202026-02-15%20160755.png)
+*Figure 3: Job List*
+
+### 2. Task Details
+Clicking on a specific **Job ID** opens the detailed view. Here you can see:
+*   **API Usage Charts**: Visualize the number of API calls and potential rate limits.
+*   **Execution Logs**: Real-time logs from the worker process.
+
+**API Usage Tracking:**
+![API Usage Charts](docs/images/Screenshot%202026-02-15%20161017.png)
+
+**Worker Execution Logs:**
+![Worker Logs](docs/images/Screenshot%202026-02-15%20161038.png)
 
 ---
 
